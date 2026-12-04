@@ -1,4 +1,18 @@
 -------------------------------------------------------------------
+Fri Dec  4 08:46:13 UTC 2026 - Adrian Schröter <adrian@suse.de>
+
+- runservices: add --help and reject unknown options
+- download_assets:
+  * add --bundle option
+  * add --createarchive option
+  * also update dir assets that are already present
+- build-recipe-docker: ignore obscpio files when preparing the webcache
+- Prefix warnings with "warning: "
+- Fix tar --sort option test
+- Allow slashes in the tag part of the url (i.e. the fragment)
+- sbom: raise cyclone DX version to 1.6
+
+-------------------------------------------------------------------
 Wed Oct 14 12:35:58 UTC 2026 - Adrian Schröter <adrian@suse.de>
 
 - ccache: fix caching when tooling calls ccache itself
