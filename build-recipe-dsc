@@ -180,6 +180,15 @@ dsc_build() {
         fi
     fi
 
+    # With OBS-DCH-RELEASE the source package is rebuilt with the new
+    # version, and dsc_move_build_result only copies out the files listed
+    # in the .changes file. dpkg-genchanges leaves out the original tarball
+    # when the previous changelog entry has the same upstream version, so
+    # ask for it explicitly.
+    if test -n "$OBS_DCH_RELEASE" ; then
+        DSC_BUILD_CMD="$DSC_BUILD_CMD -sa"
+    fi
+
     if test -e $buildroot/$TOPDIR/SOURCES/build.script ; then
 	echo "Sourcing build.script to build - it should normally run 'dpkg-buildpackage -us -uc'"
 	DSC_BUILD_CMD="source $TOPDIR/SOURCES/build.script"
