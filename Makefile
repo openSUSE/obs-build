@@ -88,6 +88,7 @@ install:
 	    export_debian_orig_from_git \
 	    unpack_slsa_provenance \
 	    generate_sbom \
+	    replacerpmfiles \
 	    $(DESTDIR)$(pkglibdir)
 	install -m644 \
 	    qemu-reg \
@@ -108,10 +109,12 @@ install:
 	install -m644 pbuild.1 $(DESTDIR)$(man1dir)
 	install -m644 buildvc.1 $(DESTDIR)$(man1dir)
 	install -m644 unrpm.1 $(DESTDIR)$(man1dir)
+	install -m644 replacerpmfiles.1 $(DESTDIR)$(man1dir)
 	ln -sf $(pkglibdir)/build $(DESTDIR)$(bindir)/build
 	ln -sf $(pkglibdir)/pbuild $(DESTDIR)$(bindir)/pbuild
 	ln -sf $(pkglibdir)/vc    $(DESTDIR)$(bindir)/buildvc
 	ln -sf $(pkglibdir)/unrpm $(DESTDIR)$(bindir)/unrpm
+	ln -sf $(pkglibdir)/replacerpmfiles $(DESTDIR)$(bindir)/replacerpmfiles
 	ln -s baselibs_configs/baselibs_global.conf $(DESTDIR)$(pkglibdir)/baselibs_global.conf
 	ln -s baselibs_configs/baselibs_global-deb.conf $(DESTDIR)$(pkglibdir)/baselibs_global-deb.conf
 
