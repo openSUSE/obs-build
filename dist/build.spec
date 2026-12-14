@@ -300,10 +300,12 @@ fi
 /usr/bin/pbuild
 /usr/bin/buildvc
 /usr/bin/unrpm
+/usr/bin/replacerpmfiles
 /usr/lib/build
 %config(noreplace) /usr/lib/build/emulator/emulator.sh
 %{_mandir}/man1/build.1*
 %{_mandir}/man1/unrpm.1*
+%{_mandir}/man1/replacerpmfiles.1*
 %{_mandir}/man1/buildvc.1*
 %{_mandir}/man1/pbuild.1*
 %if 0%{?suse_version}

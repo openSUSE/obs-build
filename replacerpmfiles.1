@@ -1,0 +1,65 @@
+.TH REPLACERPMFILES 1 "(c) 2026 SUSE LLC"
+.SH NAME
+replacerpmfiles \- replace the content of files inside a rpm file
+.SH SYNOPSIS
+.B replacerpmfiles
+.RB [ -o
+.IR outrpm ]
+.RB [ -q ]
+.I rpm
+.RI [ path=localfile ...]
+
+.HP
+.B replacerpmfiles
+.RB [ -o
+.IR outrpm ]
+.RB [ -q ]
+.B --strip-only
+.I rpm
+.SH DESCRIPTION
+The
+.B replacerpmfiles
+tool replaces the content of one or more files of an rpm file with
+the content of local files.
+The
+.I path
+is the path of the file inside the package, the
+.I localfile
+is the file that provides the new content.
+The file attributes (mode, owner, group, modification time, ...) of
+the replaced files are kept, only the content is swapped.
+Symlinks, hard links and special files cannot be replaced.
+
+As the payload changes, the signature of the rpm is removed and all
+affected digest and size tags of the header are recalculated, similar
+to what
+.B "rpm --delsign"
+leaves behind.
+The result is thus an unsigned rpm with valid digests.
+
+With
+.B --strip-only
+no file is replaced, the payload is kept as-is and only the signature
+is removed and the digests are fixed up.
+
+Unless
+.B -o
+is used, the rpm is modified in place.
+.SH OPTIONS
+.TP 8
+.B -o outrpm
+write the result to
+.I outrpm
+instead of overwriting the input rpm.
+This cannot be used together with
+.B --strip-only
+and multiple input files.
+.TP
+.B --strip-only
+just remove the signature and fix up the digests
+.TP
+.B -q
+quiet mode, do not report what was done
+.SH "SEE ALSO"
+.BR rpm (8),
+.BR unrpm (1)

@@ -1,0 +1,706 @@
+#!/usr/bin/perl -w
+
+################################################################
+#
+# Copyright (c) 2026 SUSE LLC
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License version 2 or 3 as
+# published by the Free Software Foundation, Inc.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program (see the file COPYING); if not, write to the
+# Free Software Foundation, Inc.,
+# 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301, USA
+#
+################################################################
+
+# replacerpmfiles - replace the content of files inside a rpm
+#
+# The file attributes (mode, owner, group, mtime, ...) of the replaced
+# files are kept, only the content is swapped.  Because the payload
+# and the header change, the signatures of the rpm are removed and all
+# affected digest and size tags are updated, leaving the rpm in the same
+# state as "rpm --delsign" does.
+#
+# Usage: replacerpmfiles [options] file.rpm [path-in-rpm=localfile ...]
+#        replacerpmfiles [options] --strip-only file.rpm ...
+
+BEGIN {
+  unshift @INC, ($::ENV{'BUILD_DIR'} || '/usr/lib/build');
+}
+
+use strict;
+use Digest::MD5 ();
+use Digest::SHA ();
+use File::Basename qw(dirname);
+use File::Copy qw(move);
+use PBuild::Cpio;
+use PBuild::Util;
+
+# rpm header tags we care about
+my %rpmstag = (
+  "SIGTAG_SIZE"		=> 1000,	# sig: header + payload size (32 bit)
+  "SIGTAG_1001"		=> 1001,	# sig: legacy pgp signature
+  "SIGTAG_PGP"		=> 1002,	# sig: rsa signature over header + payload
+  "SIGTAG_1003"		=> 1003,	# sig: legacy signature
+  "SIGTAG_MD5"		=> 1004,	# sig: md5 over header + payload
+  "SIGTAG_GPG"		=> 1005,	# sig: dsa signature over header + payload
+  "SIGTAG_PGP5"		=> 1006,	# sig: pgp5 signature
+  "SIGTAG_PAYLOADSIZE"	=> 1007,	# sig: uncompressed payload size (32 bit)
+  "SIGTAG_DSA"		=> 267,	# sig: dsa signature over the header
+  "SIGTAG_RSA"		=> 268,	# sig: rsa signature over the header
+  "SIGTAG_SHA1"		=> 269,	# sig: sha1 over the header
+  "SIGTAG_LONGSIGSIZE"	=> 270,		# sig: header + payload size (64 bit)
+  "SIGTAG_LONGARCHIVESIZE" => 271,	# sig: uncompressed payload size (64 bit)
+  "SIGTAG_SHA256"	=> 273,		# sig: sha256 over the header
+  "TAG_FILESIGNATURES"	=> 274,
+  "TAG_FILESIGNATURELENGTH" => 275,
+  "TAG_VERITYSIGNATURES" => 276,
+  "TAG_VERITYSIGALGO"	=> 277,
+  "SIZE"		=> 1009,	# installed size (32 bit)
+  "OLDFILENAMES"	=> 1027,
+  "FILESIZES"		=> 1028,
+  "FILEDIGESTS"		=> 1035,
+  "ARCHIVESIZE"		=> 1046,	# uncompressed payload size
+  "DIRINDEXES"		=> 1116,
+  "BASENAMES"		=> 1117,
+  "DIRNAMES"		=> 1118,
+  "PAYLOADCOMPRESSOR"	=> 1125,
+  "PAYLOADFLAGS"	=> 1126,
+  "LONGFILESIZES"	=> 5008,
+  "LONGSIZE"		=> 5009,	# installed size (64 bit)
+  "FILEDIGESTALGO"	=> 5011,
+  "PAYLOADDIGEST"	=> 5092,	# digest of the compressed payload
+  "PAYLOADDIGESTALGO"	=> 5093,
+  "PAYLOADDIGESTALT"	=> 5097,	# digest of the uncompressed payload
+);
+
+# signature header tags carrying an actual signature
+my %sigblobtags = map {$rpmstag{$_} => 1} ('SIGTAG_1001', 'SIGTAG_PGP', 'SIGTAG_1003', 'SIGTAG_GPG', 'SIGTAG_PGP5', 'SIGTAG_DSA', 'SIGTAG_RSA', 'TAG_FILESIGNATURES', 'TAG_FILESIGNATURELENGTH', 'TAG_VERITYSIGNATURES', 'TAG_VERITYSIGALGO');
+
+# pgp digest algorithm number -> digest context creator
+my %digestalgos = (
+  1  => sub {Digest::MD5->new},
+  2  => sub {Digest::SHA->new(1)},
+  8  => sub {Digest::SHA->new(256)},
+  9  => sub {Digest::SHA->new(384)},
+  10 => sub {Digest::SHA->new(512)},
+  11 => sub {Digest::SHA->new(224)},
+);
+
+# tag data type -> alignment and value size in the header data section
+my %typealign = (1 => 1, 2 => 1, 3 => 2, 4 => 4, 5 => 8, 6 => 1, 7 => 1, 8 => 1, 9 => 1);
+my %typesize = (3 => 2, 4 => 4, 5 => 8);
+
+my @tmpfiles;
+
+sub usage {
+  print STDERR "Usage: replacerpmfiles [options] file.rpm [path-in-rpm=localfile ...]\n";
+  print STDERR "       replacerpmfiles [options] --strip-only file.rpm ...\n";
+  print STDERR "\n";
+  print STDERR "Options:\n";
+  print STDERR "  -o file      write result to file instead of overwriting the input rpm\n";
+  print STDERR "  --strip-only just remove the signature and fix up the digests\n";
+  print STDERR "  -q           quiet\n";
+  print STDERR "  -h           show this help\n";
+  exit($_[0] || 0);
+}
+
+sub readn {
+  my ($fd, $len) = @_;
+  my $r = '';
+  while (length($r) < $len) {
+    my $l = sysread($fd, $r, $len - length($r), length($r));
+    die("unexpected end of file\n") if !$l;
+  }
+  return $r;
+}
+
+# copy $len bytes from $fd to an already open output handle
+sub copyn {
+  my ($fd, $out, $len) = @_;
+  while ($len > 0) {
+    # read, not sysread: PBuild::Cpio uses buffered reads
+    my $chunk;
+    my $l = read($fd, $chunk, $len > 65536 ? 65536 : $len);
+    die("unexpected end of file\n") unless $l;
+    print $out $chunk or die("write error: $!\n");
+    $len -= $l;
+  }
+}
+
+# read an rpm header at the current position of $fd
+# the data section has exactly dl bytes; signature headers are followed by
+# padding to align the start of the main header to 8 bytes
+sub readheader {
+  my ($fd, $sig) = @_;
+  my $pre = readn($fd, 16);
+  die("not a rpm (bad header magic)\n") if unpack('N', $pre) != 0x8eade801;
+  my ($il, $dl) = unpack('@8N@12N', $pre);
+  die("rpm header too large\n") if $il > 1048576 || $dl > 0x10000000;
+  my $index = readn($fd, $il * 16);
+  my $data = readn($fd, $dl);
+  my $bytes = "$pre$index$data";
+  if ($sig) {
+    $bytes .= readn($fd, (8 - length($bytes) % 8) % 8);
+  }
+  my @entries;
+  for my $i (0 .. $il - 1) {
+    my ($tag, $type, $off, $cnt) = unpack('NNNN', substr($index, $i * 16, 16));
+    push @entries, { 'tag' => $tag, 'type' => $type, 'off' => $off, 'cnt' => $cnt };
+  }
+  return { 'bytes' => $bytes, 'il' => $il, 'dl' => $dl, 'entries' => \@entries };
+}
+
+# find the first entry of a tag
+sub findentry {
+  my ($hdr, $tag) = @_;
+  for my $e (@{$hdr->{'entries'}}) {
+    return $e if $e->{'tag'} == $tag;
+  }
+  return undef;
+}
+
+# the data section of a header starts here
+sub dataoff {
+  my ($hdr) = @_;
+  return 16 + $hdr->{'il'} * 16;
+}
+
+# simple tag accessors, only support the tags we need
+sub hdrstr {
+  my ($hdr, $tag) = @_;
+  my $e = findentry($hdr, $tag) || return undef;
+  my $off = dataoff($hdr) + $e->{'off'};
+  my $end = index($hdr->{'bytes'}, "\0", $off);
+  return undef if $end < 0;
+  return substr($hdr->{'bytes'}, $off, $end - $off);
+}
+
+sub hdrint {
+  my ($hdr, $tag) = @_;
+  my $e = findentry($hdr, $tag) || return undef;
+  my $off = dataoff($hdr) + $e->{'off'};
+  return $e->{'type'} == 5 ? unpack("\@${off}Q>", $hdr->{'bytes'}) : unpack("\@${off}N", $hdr->{'bytes'});
+}
+
+# the strings of a string array tag
+sub hdrstrarr {
+  my ($hdr, $tag) = @_;
+  my $e = findentry($hdr, $tag) || return ();
+  my $off = dataoff($hdr) + $e->{'off'};
+  my @r;
+  for (1 .. $e->{'cnt'}) {
+    my $end = index($hdr->{'bytes'}, "\0", $off);
+    die("corrupted string array in header\n") if $end < 0;
+    push @r, substr($hdr->{'bytes'}, $off, $end - $off);
+    $off = $end + 1;
+  }
+  return @r;
+}
+
+# the int32/int64 array values of a tag
+sub hdrintarr {
+  my ($hdr, $tag) = @_;
+  my $e = findentry($hdr, $tag) || return ();
+  my $off = dataoff($hdr) + $e->{'off'};
+  my @r;
+  for my $i (0 .. $e->{'cnt'} - 1) {
+    push @r, $e->{'type'} == 5 ? unpack("\@" . ($off + $i * 8) . "Q>", $hdr->{'bytes'}) : unpack("\@" . ($off + $i * 4) . "N", $hdr->{'bytes'});
+  }
+  return @r;
+}
+
+# byte range of the $i'th string of a string array entry
+sub strarr_entrange {
+  my ($hdr, $e, $i) = @_;
+  my $off = dataoff($hdr) + $e->{'off'};
+  for (1 .. $i) {
+    my $end = index($hdr->{'bytes'}, "\0", $off);
+    die("corrupted string array in header\n") if $end < 0;
+    $off = $end + 1;
+  }
+  my $end = index($hdr->{'bytes'}, "\0", $off);
+  die("corrupted string array in header\n") if $end < 0;
+  return ($off, $end - $off + 1);	# start, length including NUL
+}
+
+# the raw bytes of an entry, as stored in the header data section
+sub rawentrybytes {
+  my ($hdr, $e) = @_;
+  my $off = dataoff($hdr) + $e->{'off'};
+  my $t = $e->{'type'};
+  if ($t == 6 || $t == 9) {
+    my $end = index($hdr->{'bytes'}, "\0", $off);
+    die("corrupted string in header\n") if $end < 0;
+    return substr($hdr->{'bytes'}, $off, $end - $off + 1);
+  }
+  if ($t == 8) {
+    my $start = $off;
+    for (1 .. $e->{'cnt'}) {
+      my $end = index($hdr->{'bytes'}, "\0", $off);
+      die("corrupted string array in header\n") if $end < 0;
+      $off = $end + 1;
+    }
+    return substr($hdr->{'bytes'}, $start, $off - $start);
+  }
+  return substr($hdr->{'bytes'}, $off, $e->{'cnt'} * ($typesize{$t} || 1));
+}
+
+# the "canonical" header bytes rpm uses for its header only digests
+sub canonhdrbytes {
+  my ($hdr) = @_;
+  my $bytes = $hdr->{'bytes'};
+  my ($il, $dl) = ($hdr->{'il'}, $hdr->{'dl'});
+  my $do = dataoff($hdr);
+  if ($il) {
+    my ($tag, $type, $off, $cnt) = unpack('NNNN', substr($bytes, 16, 16));
+    if (($tag == 61 || $tag == 62 || $tag == 63) && $type == 7 && $cnt == 16) {
+      my ($ttag, $ttype, $toff, $tcnt) = unpack('NNNN', substr($bytes, $do + $off, 16));
+      $toff -= 4294967296 if $toff >= 2147483648;	# convert to signed
+      if ($ttag == $tag && $ttype == 7 && $tcnt == 16 && -$toff % 16 == 0 && -$toff / 16 <= $il) {
+	$il = -$toff / 16;
+	$dl = $off + 16;
+      }
+    }
+  }
+  return substr($bytes, 0, 8) . pack('NN', $il, $dl) . substr($bytes, 16, $il * 16) . substr($bytes, $do, $dl);
+}
+
+sub normname {
+  my ($n) = @_;
+  $n =~ s{^\./}{};
+  $n =~ s{^/+}{};
+  return $n;
+}
+
+sub newtmp {
+  my ($dir, $name) = @_;
+  my $tmp = "$dir/.$name.tmp$$";
+  push @tmpfiles, $tmp;
+  unlink $tmp;
+  return $tmp;
+}
+
+# run a command with $infile[+$seek] on stdin and $outfile on stdout
+sub run_pipe {
+  my ($cmd, $infile, $seek, $outfile) = @_;
+  my $pid = PBuild::Util::xfork();
+  if (!$pid) {
+    if (!open(STDIN, '<', $infile)) {
+      warn("cannot open $infile: $!\n");
+      exit(1);
+    }
+    if ($seek && !seek(STDIN, $seek, 0)) {
+      warn("cannot seek $infile: $!\n");
+      exit(1);
+    }
+    if (!open(STDOUT, '>', $outfile)) {
+      warn("cannot open $outfile: $!\n");
+      exit(1);
+    }
+    exec @$cmd;
+    warn("cannot exec $cmd->[0]: $!\n");
+    exit(1);
+  }
+  waitpid($pid, 0);
+  die("@$cmd: failed\n") if $? != 0;
+}
+
+sub payload_compressor {
+  my ($rpm, $main, $payload_off) = @_;
+  my $compr = hdrstr($main, $rpmstag{'PAYLOADCOMPRESSOR'});
+  if (!defined $compr) {
+    # sniff the payload magic instead
+    my $fd;
+    open($fd, '<', $rpm) || die("$rpm: $!\n");
+    my $magic = '';
+    if (sysseek($fd, $payload_off, 0)) {
+      sysread($fd, $magic, 6);
+    }
+    close($fd);
+    $compr = 'gzip'  if substr($magic, 0, 2) eq "\x1f\x8b";
+    $compr = 'bzip2' if substr($magic, 0, 3) eq 'BZh';
+    $compr = 'xz'    if substr($magic, 0, 6) eq "\xfd7zXZ\x00";
+    $compr = 'zstd'  if substr($magic, 0, 4) eq "\x28\xb5\x2f\xfd";
+  }
+  die("$rpm: unsupported payload compressor '" . ($compr || 'unknown') . "'\n") unless $compr eq 'gzip' || $compr eq 'bzip2' || $compr eq 'xz' || $compr eq 'zstd';
+  return ($compr, hdrstr($main, $rpmstag{'PAYLOADFLAGS'}));
+}
+
+# split the rpm PAYLOADFLAGS string into command line arguments
+sub payload_flags_args {
+  my ($compr, $flags) = @_;
+  if ($compr eq 'zstd') {
+    # rpm encodes the level and the thread count, e.g. "19T0"
+    $flags = '19' if !defined($flags) || $flags eq '';
+    die("unsupported zstd payload flags '$flags'\n") unless $flags =~ /^(\d+)(?:T(\d+))?$/;
+    my @args = ("-$1");
+    push @args, "-T$2" if defined $2;
+    return @args;
+  }
+  my @args;
+  for my $f (split / /, defined($flags) ? $flags : '') {
+    die("unsupported $compr payload flags '$flags'\n") unless $f =~ /^-?[\w,.=]+$/;
+    push @args, $f =~ /^-/ ? $f : "-$f";
+  }
+  push @args, '-9' if !@args;
+  return @args;
+}
+
+# decompress the payload, replace the file contents and recompress.
+# without replacements the payload is just passed through.
+# returns the new payload file, the uncompressed payload size (undef if
+# the payload was not touched), the uncompressed payload file and the
+# per file info
+sub rewrite_payload {
+  my ($rpm, $payload_off, $compr, $flags, $reps, $dnew, $tmpdir) = @_;
+  my @done;
+  if (!@$reps) {
+    # pass the payload through unchanged
+    my $payload = newtmp($tmpdir, 'replacerpmfiles-payload');
+    my $in;
+    open($in, '<', $rpm) || die("$rpm: $!\n");
+    binmode($in);
+    sysseek($in, $payload_off, 0) || die("$rpm: seek: $!\n");
+    my $out;
+    open($out, '>', $payload) || die("$payload: $!\n");
+    binmode($out);
+    my $b;
+    while (my $l = sysread($in, $b, 65536)) {
+      print $out $b or die("$payload: write error: $!\n");
+    }
+    close($out);
+    close($in);
+    return ($payload, undef, undef, \@done);
+  }
+  my %todo;
+  for my $r (@$reps) {
+    die("$r->[1]: no such file\n") unless -e $r->[1];
+    die("$r->[1]: not a plain file\n") unless -f _;
+    $todo{normname($r->[0])} = [$r->[0], $r->[1]];
+  }
+  my $cpiofile = newtmp($tmpdir, 'replacerpmfiles-cpio');
+  run_pipe([$compr, '-dc'], $rpm, $payload_off, $cpiofile);
+  my $outcpio = newtmp($tmpdir, 'replacerpmfiles-cpio2');
+  my $cin;
+  open($cin, '<', $cpiofile) || die("$cpiofile: $!\n");
+  binmode($cin);
+  my $cout;
+  open($cout, '>', $outcpio) || die("$outcpio: $!\n");
+  binmode($cout);
+  while (1) {
+    my $head = PBuild::Cpio::cpio_read($cin, 110);
+    my ($ent, $namesize, $namepad, $size, $pad) = PBuild::Cpio::cpio_parse($head);
+    my $namedata = PBuild::Cpio::cpio_read($cin, $namesize + $namepad);
+    my $name = $namedata;
+    $name =~ s/\0.*//s;
+    if (!$size && $name eq 'TRAILER!!!') {
+      print $cout "$head$namedata" or die("$outcpio: write error: $!\n");
+      last;
+    }
+    my $rep = delete $todo{normname($name)};
+    if (!$rep) {
+      print $cout "$head$namedata" or die("$outcpio: write error: $!\n");
+      copyn($cin, $cout, $size + $pad);
+      next;
+    }
+    die("$rpm: $rep->[0]: not a regular file in the package\n") if $ent->{'cpiotype'} != 8;
+    die("$rpm: $rep->[0]: is a hard link in the package\n") if hex(substr($head, 38, 8)) > 1;
+    die("$rpm: $rep->[0]: files of 4G or more are not supported\n") if $size == 0xffffffff;
+    my $newsize = -s $rep->[1];
+    die("$rep->[1]: files of 4G or more are not supported\n") if $newsize >= 0xffffffff;
+    # keep the hex case of the original size field
+    my $sizefmt = substr($head, 54, 8) =~ /[A-F]/ ? '%08X' : '%08x';
+    my $newhead = $head;
+    substr($newhead, 54, 8) = sprintf($sizefmt, $newsize);
+    # discard the original content
+    PBuild::Cpio::skipin($cin, $size + $pad);
+    my $lf;
+    open($lf, '<', $rep->[1]) || die("$rep->[1]: $!\n");
+    binmode($lf);
+    my $dg = $dnew->();
+    print $cout "$newhead$namedata" or die("$outcpio: write error: $!\n");
+    my $left = $newsize;
+    while ($left > 0) {
+      my $b;
+      my $l = read($lf, $b, $left > 65536 ? 65536 : $left);
+      die("$rep->[1]: changed while reading\n") if !$l;
+      $left -= $l;
+      $dg->add($b);
+      print $cout $b or die("$outcpio: write error: $!\n");
+    }
+    my $b;
+    die("$rep->[1]: changed while reading\n") if read($lf, $b, 1);
+    close($lf);
+    if ($newsize % 4) {
+      print $cout "\0" x (4 - $newsize % 4) or die("$outcpio: write error: $!\n");
+    }
+    push @done, { 'path' => $rep->[0], 'oldsize' => $size, 'newsize' => $newsize, 'digest' => $dg->hexdigest };
+  }
+  # copy the padding after the trailer
+  my $b;
+  while (read($cin, $b, 65536)) {
+    print $cout $b or die("$outcpio: write error: $!\n");
+  }
+  close($cout) || die("$outcpio: write error: $!\n");
+  close($cin);
+  if (%todo) {
+    die("$rpm: no '" . join("', '", sort map {$_->[0]} values %todo) . "' in package\n");
+  }
+  my @comp = ($compr, '-c', payload_flags_args($compr, $flags));
+  my $payload = newtmp($tmpdir, 'replacerpmfiles-payload');
+  run_pipe(\@comp, $outcpio, 0, $payload);
+  return ($payload, -s $outcpio, $outcpio, \@done);
+}
+
+# build a new signature header: drop the signature blobs and recompute
+# all size and digest tags
+sub build_sigheader {
+  my ($osig, $main, $payloadfile, $uncompressed) = @_;
+  my $mainbytes = $main->{'bytes'};
+  my $size64 = length($mainbytes) + -s $payloadfile;
+  my $md5 = Digest::MD5->new();
+  $md5->add($mainbytes);
+  my $fd;
+  open($fd, '<', $payloadfile) || die("$payloadfile: $!\n");
+  binmode($fd);
+  $md5->addfile($fd);
+  close($fd);
+  my $canon = canonhdrbytes($main);
+  my %newvalues = (
+    $rpmstag{'SIGTAG_MD5'}	=> $md5->digest,
+    $rpmstag{'SIGTAG_SHA1'}	=> Digest::SHA::sha1_hex($canon) . "\0",
+    $rpmstag{'SIGTAG_SHA256'}	=> Digest::SHA::sha256_hex($canon) . "\0",
+    $rpmstag{'SIGTAG_SIZE'}	=> $size64 <= 0xffffffff ? pack('N', $size64) : undef,
+    $rpmstag{'SIGTAG_LONGSIGSIZE'} => pack('Q>', $size64),
+    $rpmstag{'SIGTAG_PAYLOADSIZE'} => defined($uncompressed) && $uncompressed <= 0xffffffff ? pack('N', $uncompressed) : undef,
+    $rpmstag{'SIGTAG_LONGARCHIVESIZE'} => defined($uncompressed) ? pack('Q>', $uncompressed) : undef,
+  );
+  # when the payload was not touched the original sizes still apply
+  delete $newvalues{$rpmstag{'SIGTAG_PAYLOADSIZE'}} if !defined($uncompressed);
+  delete $newvalues{$rpmstag{'SIGTAG_LONGARCHIVESIZE'}} if !defined($uncompressed);
+  # 32 bit tags cannot represent the new size, rpm leaves them out then
+  my %drop = map {$_ => 1} grep {!defined($newvalues{$_})} keys %newvalues;
+  my @keep = grep {!$sigblobtags{$_->{'tag'}}} @{$osig->{'entries'}};
+  my $regiontag = 62;
+  if (@keep && $keep[0]->{'tag'} >= 61 && $keep[0]->{'tag'} <= 63 && $keep[0]->{'type'} == 7 && $keep[0]->{'cnt'} == 16) {
+    $regiontag = shift(@keep)->{'tag'};
+  }
+  @keep = grep {$_->{'tag'} != $regiontag} @keep;
+  my $data = '';
+  my @ents;
+  for my $e (@keep) {
+    next if $drop{$e->{'tag'}};
+    my $val = $newvalues{$e->{'tag'}};
+    $val = rawentrybytes($osig, $e) unless defined $val;
+    my $align = $typealign{$e->{'type'}} || 1;
+    $data .= "\0" x (($align - length($data) % $align) % $align);
+    push @ents, [$e->{'tag'}, $e->{'type'}, length($data), $e->{'cnt'}];
+    $data .= $val;
+  }
+  # the region trailer goes to the end of the data area
+  my $roff = length($data);
+  $data .= pack('NNNN', $regiontag, 7, (-16 * (1 + @ents)) & 0xffffffff, 16);
+  unshift @ents, [$regiontag, 7, $roff, 16];
+  my $index = '';
+  $index .= pack('NNNN', @$_) for @ents;
+  my $bytes = "\x8e\xad\xe8\x01\x00\x00\x00\x00" . pack('NN', scalar(@ents), length($data)) . $index . $data;
+  # pad so that the main header starts at a 8 byte boundary
+  $bytes .= "\0" x ((8 - length($bytes) % 8) % 8);
+  return $bytes;
+}
+
+# recompute the payload digest and archive size tags of the main header
+sub patch_payload_digests {
+  my ($main, $payloadfile, $uncompressed, $cpiofile, $dnew) = @_;
+  # without a new payload the old tags are still correct
+  return if !defined($uncompressed);
+  for my $tag ($rpmstag{'PAYLOADDIGEST'}, $rpmstag{'PAYLOADDIGESTALT'}) {
+    my $e = findentry($main, $tag) || next;
+    die("unexpected PAYLOADDIGEST entry\n") if $e->{'type'} != 8 || $e->{'cnt'} != 1;
+    my $dg = $dnew->();
+    my $fd;
+    open($fd, '<', $tag == $rpmstag{'PAYLOADDIGEST'} ? $payloadfile : $cpiofile) || die("$!\n");
+    binmode($fd);
+    $dg->addfile($fd);
+    close($fd);
+    my $hex = $dg->hexdigest;
+    my ($off, $len) = strarr_entrange($main, $e, 0);
+    die("unexpected payload digest string length\n") if $len != length($hex) + 1;
+    substr($main->{'bytes'}, $off, $len) = "$hex\0";
+  }
+  # legacy uncompressed archive size
+  if (my $e = findentry($main, $rpmstag{'ARCHIVESIZE'})) {
+    die("unexpected ARCHIVESIZE entry\n") if $e->{'type'} != 4 || $e->{'cnt'} != 1;
+    die("uncompressed payload too large for ARCHIVESIZE\n") if $uncompressed > 0xffffffff;
+    substr($main->{'bytes'}, dataoff($main) + $e->{'off'}, 4) = pack('N', $uncompressed);
+  }
+}
+
+sub replacerpmfile {
+  my ($rpm, $reps, $output) = @_;
+  my $fd;
+  open($fd, '<', $rpm) || die("$rpm: $!\n");
+  binmode($fd);
+  my $lead = readn($fd, 96);
+  my ($magic, $sigtype) = unpack('N@78n', $lead);
+  die("$rpm: not a rpm\n") if $magic != 0xedabeedb || $sigtype != 5;
+  my $sig = readheader($fd, 1);
+  my $main = readheader($fd);
+  close($fd);
+  my $payload_off = 96 + length($sig->{'bytes'}) + length($main->{'bytes'});
+
+  my $nrsig = grep {$sigblobtags{$_->{'tag'}}} @{$sig->{'entries'}};
+
+  # map package paths to the file index and check the replacements
+  my %fileidx;
+  my @basenames = hdrstrarr($main, $rpmstag{'BASENAMES'});
+  if (@basenames) {
+    my @dirnames = hdrstrarr($main, $rpmstag{'DIRNAMES'});
+    my @diridx = hdrintarr($main, $rpmstag{'DIRINDEXES'});
+    for my $i (0 .. $#basenames) {
+      my $dir = defined($diridx[$i]) && defined($dirnames[$diridx[$i]]) ? $dirnames[$diridx[$i]] : '';
+      $fileidx{normname($dir . $basenames[$i])} = $i if !defined($fileidx{normname($dir . $basenames[$i])});
+    }
+  } else {
+    my @filenames = hdrstrarr($main, $rpmstag{'OLDFILENAMES'});
+    for my $i (0 .. $#filenames) {
+      $fileidx{normname($filenames[$i])} = $i if !defined($fileidx{normname($filenames[$i])});
+    }
+  }
+  for my $r (@$reps) {
+    die("$rpm: no '" . $r->[0] . "' in package\n") if !defined $fileidx{normname($r->[0])};
+  }
+
+  my ($compr, $flags) = payload_compressor($rpm, $main, $payload_off);
+  my $algo = hdrint($main, $rpmstag{'FILEDIGESTALGO'});
+  my $dnew = $digestalgos{defined($algo) ? $algo : 1};
+  die("$rpm: unsupported file digest algorithm $algo\n") if !$dnew;
+  my ($payloadfile, $uncompressed, $cpiofile, $done) = rewrite_payload($rpm, $payload_off, $compr, $flags, $reps, $dnew, dirname($output || $rpm));
+
+  # patch the file size and digest entries of the main header
+  if (@$done) {
+    my $fdig = findentry($main, $rpmstag{'FILEDIGESTS'});
+    my $fsiz = findentry($main, $rpmstag{'FILESIZES'});
+    my $lfsiz = findentry($main, $rpmstag{'LONGFILESIZES'});
+    if (!$fsiz && !$lfsiz && grep {$_->{'newsize'} != $_->{'oldsize'}} @$done) {
+      die("$rpm: no FILESIZES entry in header\n");
+    }
+    for my $d (@$done) {
+      my $i = $fileidx{normname($d->{'path'})};
+      if ($lfsiz) {
+	die("$rpm: unexpected LONGFILESIZES entry\n") if $lfsiz->{'type'} != 5 || $i >= $lfsiz->{'cnt'};
+	substr($main->{'bytes'}, dataoff($main) + $lfsiz->{'off'} + $i * 8, 8) = pack('Q>', $d->{'newsize'});
+      }
+      if ($fsiz) {
+	die("$rpm: unexpected FILESIZES entry\n") if $fsiz->{'type'} != 4 || $i >= $fsiz->{'cnt'};
+	# rpm stores 4G - 1 in FILESIZES if the file is bigger and LONGFILESIZES exists
+	die("$rpm: file size of $d->{'path'} too large for FILESIZES\n") if !$lfsiz && $d->{'newsize'} > 0xffffffff;
+	substr($main->{'bytes'}, dataoff($main) + $fsiz->{'off'} + $i * 4, 4) = pack('N', $d->{'newsize'} > 0xffffffff ? 0xffffffff : $d->{'newsize'});
+      }
+      if ($fdig) {
+	die("$rpm: unexpected FILEDIGESTS entry\n") if $fdig->{'type'} != 8 || $i >= $fdig->{'cnt'};
+	my ($off, $len) = strarr_entrange($main, $fdig, $i);
+	die("$rpm: cannot replace the digest of $d->{'path'} with one of different length\n") if $len != length($d->{'digest'}) + 1;
+	substr($main->{'bytes'}, $off, $len) = $d->{'digest'} . "\0";
+      }
+    }
+    my $delta = 0;
+    $delta += $_->{'newsize'} - $_->{'oldsize'} for @$done;
+    my $lsize = findentry($main, $rpmstag{'LONGSIZE'});
+    if (my $e = findentry($main, $rpmstag{'SIZE'})) {
+      my $size = unpack('N', substr($main->{'bytes'}, dataoff($main) + $e->{'off'}, 4));
+      $size += $delta;
+      # rpm stores 4G - 1 in SIZE if the package is bigger and LONGSIZE exists
+      die("$rpm: package size out of range\n") if $size < 0 || ($size > 0xffffffff && !$lsize);
+      substr($main->{'bytes'}, dataoff($main) + $e->{'off'}, 4) = pack('N', $size > 0xffffffff ? 0xffffffff : $size);
+    }
+    if ($lsize) {
+      die("$rpm: unexpected LONGSIZE entry\n") if $lsize->{'type'} != 5 || $lsize->{'cnt'} != 1;
+      my $size = unpack('Q>', substr($main->{'bytes'}, dataoff($main) + $lsize->{'off'}, 8));
+      $size += $delta;
+      substr($main->{'bytes'}, dataoff($main) + $lsize->{'off'}, 8) = pack('Q>', $size);
+    }
+  }
+  patch_payload_digests($main, $payloadfile, $uncompressed, $cpiofile, $dnew);
+
+  # rebuild the signature header without the signature blobs
+  my $sigbytes = build_sigheader($sig, $main, $payloadfile, $uncompressed);
+
+  # write the result
+  my $dest = $output || $rpm;
+  my $tmp = newtmp(dirname($dest), 'replacerpmfiles');
+  my $out;
+  open($out, '>', $tmp) || die("$tmp: $!\n");
+  binmode($out);
+  print $out $lead or die("$tmp: write error: $!\n");
+  print $out $sigbytes or die("$tmp: write error: $!\n");
+  print $out $main->{'bytes'} or die("$tmp: write error: $!\n");
+  my $pfd;
+  open($pfd, '<', $payloadfile) || die("$payloadfile: $!\n");
+  binmode($pfd);
+  copyn($pfd, $out, -s $payloadfile);
+  close($pfd);
+  close($out) || die("$tmp: write error: $!\n");
+  my @s = stat($rpm);
+  chmod $s[2] & 07777, $tmp if @s;
+  move($tmp, $dest) || die("cannot move $tmp to $dest: $!\n");
+  @tmpfiles = grep {$_ ne $tmp} @tmpfiles;
+  return ($done, $nrsig);
+}
+
+############################################
+
+my $output;
+my $striponly;
+my $quiet;
+while (@ARGV && $ARGV[0] =~ /^-/) {
+  my $opt = shift @ARGV;
+  last if $opt eq '--';
+  if ($opt eq '-o' || $opt eq '--output') {
+    die("argument required for $opt\n") unless @ARGV;
+    $output = shift @ARGV;
+  } elsif ($opt eq '--strip-only') {
+    $striponly = 1;
+  } elsif ($opt eq '-q' || $opt eq '--quiet') {
+    $quiet = 1;
+  } elsif ($opt eq '-h' || $opt eq '--help') {
+    usage(0);
+  } else {
+    print STDERR "unknown option $opt\n";
+    usage(1);
+  }
+}
+$SIG{'INT'} = $SIG{'TERM'} = sub { unlink @tmpfiles; exit(1) };
+END { unlink @tmpfiles; }
+
+if (!@ARGV) {
+  usage(1);
+}
+elsif ($striponly) {
+  if ($output && @ARGV > 1) {
+    die("cannot use -o with multiple files\n");
+  }
+  for my $rpm (@ARGV) {
+    my (undef, $nrsig) = replacerpmfile($rpm, [], $output);
+    print "$rpm: removed $nrsig signature tag(s)\n" if !$quiet;
+  }
+} else {
+  die("need a rpm file and at least one path-in-rpm=localfile argument\n") if @ARGV < 2;
+  my $rpm = shift @ARGV;
+  my @reps;
+  for my $a (@ARGV) {
+    die("'$a': expected path-in-rpm=localfile\n") unless $a =~ /^([^=]+)=(.*)$/s;
+    push @reps, [$1, $2];
+  }
+  my ($done) = replacerpmfile($rpm, \@reps, $output);
+  print "$rpm: replaced $_->{'path'} ($_->{'oldsize'} -> $_->{'newsize'} bytes)\n" for @$done;
+}
+exit(0);
