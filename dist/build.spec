@@ -188,8 +188,11 @@ SUSE_V=%{?suse_version}
 SLE_V=%{?sle_version}
 
 # git based builds, using the git branch name. Maybe we can take it also from there one day.
-%if %suse_version == 1610
+%if %suse_version == 1620
 ln -s slfo-main.conf default.conf
+%endif
+%if %suse_version == 1610
+ln -s slfo-1.3.conf default.conf
 %endif
 %if %suse_version == 1600
 ln -s slfo-1.2.conf default.conf
