@@ -1,4 +1,12 @@
 -------------------------------------------------------------------
+Mon Dec 21 14:15:48 UTC 2026 - Adrian Schroeter <adrian@suse.de>
+
+- Add support for comparing arch packages
+- configs:
+  * added slfo-1.3 and debian-13
+  * updated slfo-main and debian-unstable
+
+-------------------------------------------------------------------
 Fri Dec  4 08:46:13 UTC 2026 - Adrian Schröter <adrian@suse.de>
 
 - runservices: add --help and reject unknown options
