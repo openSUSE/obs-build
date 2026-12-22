@@ -1,4 +1,48 @@
 -------------------------------------------------------------------
+Tue Dec 22 10:43:59 UTC 2026 - Dirk Müller <dmueller@suse.com>
+
+- include license
+
+-------------------------------------------------------------------
+Mon Dec 21 14:15:48 UTC 2026 - Adrian Schroeter <adrian@suse.de>
+
+- Add support for comparing arch packages
+- configs:
+  * added slfo-1.3 and debian-13
+  * updated slfo-main and debian-unstable
+
+-------------------------------------------------------------------
+Fri Dec  4 08:46:13 UTC 2026 - Adrian Schröter <adrian@suse.de>
+
+- runservices: add --help and reject unknown options
+- download_assets:
+  * add --bundle option
+  * add --createarchive option
+  * also update dir assets that are already present
+- build-recipe-docker: ignore obscpio files when preparing the webcache
+- Prefix warnings with "warning: "
+- Fix tar --sort option test
+- Allow slashes in the tag part of the url (i.e. the fragment)
+- sbom: raise cyclone DX version to 1.6
+
+-------------------------------------------------------------------
+Wed Oct 14 12:35:58 UTC 2026 - Adrian Schröter <adrian@suse.de>
+
+- ccache: fix caching when tooling calls ccache itself
+- chroot: set the max data size as soft limit
+- Add BuildFlags: rpm-installtime for reproducible rpmdb
+- obs-docker-support: clean old repository data of our obs_repository
+- generate_sbom:
+  * add support for package dependencies
+  * support filelist generation for --product and --rpmmd
+  * cummulate CONTAINS relations for spdx3
+  * generate a pseudo package for installation repositories
+  * use 'install' as package purpose for --rpmmd
+  * pass the vcs and disturl via the rootpkg
+- obs-docker-support: remove the Index.db datebase if it did not exist before
+- general refactoring of code
+
+-------------------------------------------------------------------
 Thu Sep 10 09:46:56 UTC 2026 - Adrian Schröter <adrian@suse.de>
 
 - SBOM:
@@ -9,7 +53,7 @@ Thu Sep 10 09:46:56 UTC 2026 - Adrian Schröter <adrian@suse.de>
 Tue Sep  8 08:53:23 UTC 2026 - Adrian Schröter <adrian@suse.de>
 
 - SBOM:
-  * Allow to create reduced SBOM of containers via 
+  * Allow to create reduced SBOM of containers via
     #!SbomNoFilesGeneration
   * --no-pretty switch for stripping whitespace
 
@@ -29,7 +73,7 @@ Tue Sep  1 08:56:40 UTC 2026 - Adrian Schröter <adrian@suse.de>
   * reuse old container binary data if it matches
   * Do not use a bind mount for /dev/ptmx
   * Fix auth for multiple remote registry assets
-- Docker: 
+- Docker:
   * strip --mount and --network from RUN lines
   * add support for #!FilterBaseContainerPkgs
   * use BUILD_BUILDTIME in the containerinfo if it is set
@@ -77,7 +121,7 @@ Thu Jun 11 09:26:29 UTC 2026 - Adrian Schröter <adrian@suse.de>
   * Build: dispatch Build::Deb queries for .ddeb files
   * Add support for comparing deb packages
   * dsc: delete _scmsync.obsinfo from BUILD/
-- pbuild: 
+- pbuild:
   * Allow YAML for the _pbuild file
   * Enable autoflush for stdout
   * support --define, --with, --without
@@ -195,7 +239,7 @@ Mon Feb  2 14:41:36 UTC 2026 - Adrian Schröter <adrian@suse.de>
 - oci-archive
   * Support package list introspection
   * Support sbom generation
-- Docker.pm: Also handle 'zypper update' 
+- Docker.pm: Also handle 'zypper update'
 - obs-docker-support: Pass --no-refresh to zypper
 - fail if PKGID can not be queried
 - Add a workaround to fix builds on debian aarch64 with old systemd versions
@@ -257,7 +301,7 @@ Mon Jun  2 11:02:46 UTC 2025 - Adrian Schröter <adrian@localhost>
 - productcomposer: support version 0.6.0 extensions
 - mkosi: also fetch InitrdPackages= dependencies
 - qemu 10.0 compability fix
-- rpm 
+- rpm
   * Fix querying the pkgid from rpm packages
   * Support new %span macro
   * Fall back to the sha256 signature header if there is no md5 header
@@ -698,7 +742,7 @@ Tue May 31 09:10:07 UTC 2022 - Adrian Schröter <adrian@suse.de>
 
 - Revert "avod aio=io_uring for now on SLE15-SP4 workers"
 - deb: defer dpkg triggers until all packages are installed, and disable man-db altogether
-- Add support of Debian Source format 3.0 (quilt) 
+- Add support of Debian Source format 3.0 (quilt)
 
 -------------------------------------------------------------------
 Fri Apr 29 11:53:59 UTC 2022 - Adrian Schröter <adrian@suse.de>
@@ -789,7 +833,7 @@ Minor improvements
     - using zstd for preinstallimages
     - no more unpacking progress indicators to avoid slowdown
     - virtio handling
-  * fixed vm-type=qemu 
+  * fixed vm-type=qemu
   * multiple smaller bugfixes and speed improvements
 
 -------------------------------------------------------------------
@@ -924,7 +968,7 @@ Thu Aug 20 08:07:30 UTC 2020 - Adrian Schröter <adrian@suse.de>
 - avoid double removal of obscpio files
 - docker:
   * support builds using USER root statements
-  * proper error handling when obs-docker-support gets called as 
+  * proper error handling when obs-docker-support gets called as
     non-root
   * helm build target support
   * support milestone handling
@@ -1250,7 +1294,7 @@ Fri Feb  9 15:17:38 UTC 2018 - adrian@suse.de
 
 -------------------------------------------------------------------
 Wed Jan 31 13:37:35 UTC 2018 - adrian@suse.de
- 
+
 - add own baselibs config for SLE 11
 
 -------------------------------------------------------------------
@@ -1594,7 +1638,7 @@ Tue Oct 15 09:37:05 UTC 2013 - adrian@suse.de
 - export .packages, .verified and .ova files for kiwi
 - initvm code cleanup
 - Do not specify compression format for Arch packages when extracting
-- export kiwi-image:$type for kiwi files with schemaversion 5.6 or newer 
+- export kiwi-image:$type for kiwi files with schemaversion 5.6 or newer
 - mount tmpfs on $BUILD_ROOT/dev/shm
 - Create devices nodes if udev is not running
 - more arm architectures
@@ -1978,7 +2022,7 @@ Mon Oct 18 14:38:16 UTC 2010 - lnussel@suse.de
 Fri Oct 15 10:27:08 UTC 2010 - adrian@suse.de
 
 - update to current git
-  * export also fallback archs as exclusive archs for kiwi product 
+  * export also fallback archs as exclusive archs for kiwi product
     building, fixes factory dvd5 64bit media
   * cross build fixes by Martin Mohring
   * correct disk image file creation, it was one byte too large by James Perkins
@@ -2069,12 +2113,12 @@ Wed Apr 21 09:58:46 UTC 2010 - adrian@suse.de
 -------------------------------------------------------------------
 Mon Apr 19 00:54:32 CEST 2010 - ro@suse.de
 
-- build-mkbaselibs: also move baselibs*conf to subpackage 
+- build-mkbaselibs: also move baselibs*conf to subpackage
 
 -------------------------------------------------------------------
 Fri Apr 16 01:11:45 CEST 2010 - ro@suse.de
 
-- add BuildIgnore build-mkbaselibs to be able to bootstrap 
+- add BuildIgnore build-mkbaselibs to be able to bootstrap
 
 -------------------------------------------------------------------
 Thu Apr 15 14:04:56 UTC 2010 - adrian@suse.de
@@ -2108,7 +2152,7 @@ Wed Mar 10 13:34:45 UTC 2010 - adrian@suse.de
 -------------------------------------------------------------------
 Mon Mar  8 12:07:03 UTC 2010 - adrian@suse.de
 
-- create default.conf symlink to correct *.conf based on 
+- create default.conf symlink to correct *.conf based on
   %suse_version and %sles_version macros
 
 -------------------------------------------------------------------
@@ -2174,7 +2218,7 @@ Fri Nov 27 09:44:56 UTC 2009 - adrian@suse.de
 
 - update to svn(r9279)
   Debian packages get configured at install time  again now.
-  But keeping additional configuration step afterwards for failed 
+  But keeping additional configuration step afterwards for failed
   configutions (due to dep cycles)
 
 -------------------------------------------------------------------
@@ -2278,7 +2322,7 @@ Fri Feb 20 12:04:00 CET 2009 - adrian@suse.de
 -------------------------------------------------------------------
 Tue Jan 27 14:27:19 CET 2009 - adrian@suse.de
 
-- update to current buildservice/1.5 branch 
+- update to current buildservice/1.5 branch
 - More fixes for kiwi image build
 - Move Susetags.pm to correct Build:: namespace
 
@@ -2297,7 +2341,7 @@ Fri Dec  5 09:11:19 CET 2008 - froh@suse.de
 -------------------------------------------------------------------
 Fri Dec  5 02:26:21 CET 2008 - ro@suse.de
 
-- delete baselibs.conf (nowadays stored in package sources) 
+- delete baselibs.conf (nowadays stored in package sources)
 
 -------------------------------------------------------------------
 Wed Dec  3 13:17:26 CET 2008 - ro@suse.de
@@ -2486,7 +2530,7 @@ Fri Nov 24 17:43:28 CET 2006 - mls@suse.de
 -------------------------------------------------------------------
 Thu Aug 24 00:49:19 CEST 2006 - ro@suse.de
 
-- init_buildsystem: when preinstalling, handle only sh scripts 
+- init_buildsystem: when preinstalling, handle only sh scripts
 
 -------------------------------------------------------------------
 Wed Jun 14 17:42:26 CEST 2006 - mls@suse.de

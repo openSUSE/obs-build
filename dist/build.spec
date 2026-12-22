@@ -295,6 +295,7 @@ fi
 
 %files
 %defattr(-,root,root)
+%license COPYING
 %doc README.md docs
 /usr/bin/build
 /usr/bin/pbuild
